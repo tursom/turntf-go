@@ -356,7 +356,7 @@ func (c *HTTPClient) ListNodeLoggedInUsers(ctx context.Context, token string, no
 | `Message` | 持久化消息 | `Recipient`, `NodeID`, `Seq`, `Sender`, `Body`, `CreatedAtHLC` |
 | `Packet` | 瞬时包 | `PacketID`, `Recipient`, `Sender`, `Body`, `DeliveryMode`, `TargetSession` |
 | `RelayAccepted` | 瞬时包受理结果 | `PacketID`, `TargetNodeID`, `Recipient`, `DeliveryMode`, `TargetSession` |
-| `MessageCursor` | 消息游标 | `NodeID`, `Seq` |
+| `MessageCursor` | 消息游标 | `Recipient`, `NodeID`, `Seq` |
 | `CursorStore` | 游标存储接口 | `LoadSeenMessages`, `SaveMessage`, `SaveCursor` |
 | `DeliveryMode` | 瞬时投递模式 | `DeliveryModeBestEffort`, `DeliveryModeRouteRetry` |
 | `AttachmentType` | 附件类型 | `ChannelManager`, `ChannelWriter`, `ChannelSubscription`, `UserBlacklist` |

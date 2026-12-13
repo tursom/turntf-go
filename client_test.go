@@ -206,7 +206,7 @@ func TestClientLoginMessageAckSendAndPing(t *testing.T) {
 
 	select {
 	case cursor := <-acked:
-		if cursor != (MessageCursor{NodeID: 4096, Seq: 7}) {
+		if cursor != (MessageCursor{Recipient: UserRef{NodeID: 4096, UserID: 1025}, NodeID: 4096, Seq: 7}) {
 			t.Fatalf("unexpected ack cursor: %+v", cursor)
 		}
 	case <-time.After(2 * time.Second):

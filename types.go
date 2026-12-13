@@ -46,11 +46,12 @@ type User struct {
 	OriginNodeID   int64  `json:"origin_node_id"`
 }
 
-// MessageCursor 标识一个消息的位置，由消息所在节点 ID 和序列号组成。
+// MessageCursor 标识一个消息的位置，由消息所属目标、所在节点 ID 和序列号组成。
 // 用于消息去重、ACK 确认和断线重连时的消息恢复。
 type MessageCursor struct {
-	NodeID int64 `json:"node_id"`
-	Seq    int64 `json:"seq"`
+	Recipient UserRef `json:"recipient,omitempty"`
+	NodeID    int64   `json:"node_id"`
+	Seq       int64   `json:"seq"`
 }
 
 // DeliveryMode 表示瞬时消息（Packet）的投递模式。
@@ -509,9 +510,9 @@ type ListUsersRequest struct {
 	UID  UserRef `json:"uid,omitempty"`
 }
 
-// Cursor 返回该消息的游标，由消息所在节点 ID 和序列号组成，用于消息去重和 ACK 确认。
+// Cursor 返回该消息的游标，由消息目标、所在节点 ID 和序列号组成，用于消息去重和 ACK 确认。
 func (m Message) Cursor() MessageCursor {
-	return MessageCursor{NodeID: m.NodeID, Seq: m.Seq}
+	return MessageCursor{Recipient: m.Recipient, NodeID: m.NodeID, Seq: m.Seq}
 }
 
 func normalizeLoginName(value string) string {
@@ -751,8 +752,9 @@ func usersFromProto(items []*pb.User) []User {
 
 func cursorToProto(in MessageCursor) *pb.MessageCursor {
 	return &pb.MessageCursor{
-		NodeId: in.NodeID,
-		Seq:    in.Seq,
+		NodeId:    in.NodeID,
+		Seq:       in.Seq,
+		Recipient: userRefToProto(in.Recipient),
 	}
 }
 
@@ -761,8 +763,9 @@ func cursorFromProto(in *pb.MessageCursor) MessageCursor {
 		return MessageCursor{}
 	}
 	return MessageCursor{
-		NodeID: in.NodeId,
-		Seq:    in.Seq,
+		Recipient: userRefFromProto(in.Recipient),
+		NodeID:    in.NodeId,
+		Seq:       in.Seq,
 	}
 }
 
