@@ -41,9 +41,11 @@ type httpAttachmentRequest struct {
 }
 
 type httpMessageRequest struct {
-	Body         []byte `json:"body"`
-	DeliveryKind string `json:"delivery_kind,omitempty"`
-	DeliveryMode string `json:"delivery_mode,omitempty"`
+	Body           []byte          `json:"body"`
+	DeliveryKind   string          `json:"delivery_kind,omitempty"`
+	DeliveryMode   string          `json:"delivery_mode,omitempty"`
+	SyncMode       MessageSyncMode `json:"sync_mode,omitempty"`
+	TraceRequested bool            `json:"trace_requested,omitempty"`
 }
 
 type httpCreateUserRequest struct {
@@ -69,6 +71,7 @@ type httpUserResponse struct {
 }
 
 type httpMessageResponse struct {
+	TraceID      string  `json:"trace_id,omitempty"`
 	Recipient    UserRef `json:"recipient"`
 	NodeID       int64   `json:"node_id"`
 	Seq          int64   `json:"seq"`
@@ -301,6 +304,9 @@ func (c *HTTPClient) CreateSubscription(ctx context.Context, token string, userR
 // peerNodeID 和 peerUserID 为可选的会话过滤参数，同时指定时将仅返回与指定 Peer 相关的消息。
 // target 的 node_id/user_id 允许为 0（服务端将其解析为"当前用户"）。
 func (c *HTTPClient) ListMessages(ctx context.Context, token string, target UserRef, limit int, peerNodeID, peerUserID int64) ([]Message, error) {
+	if err := target.validateOptional(); err != nil {
+		return nil, fmt.Errorf("invalid target: %w", err)
+	}
 	values := url.Values{}
 	if limit > 0 {
 		values.Set("limit", strconv.Itoa(limit))
@@ -322,16 +328,25 @@ func (c *HTTPClient) ListMessages(ctx context.Context, token string, target User
 // PostMessage 通过 HTTP 接口向目标用户发送一条持久化消息。
 // body 为消息内容的字节数组，不能为空。返回已保存的消息详情。
 func (c *HTTPClient) PostMessage(ctx context.Context, token string, target UserRef, body []byte) (Message, error) {
+	return c.PostMessageWithOptions(ctx, token, SendMessageInput{Target: target, Body: body})
+}
+
+// PostMessageWithOptions 支持可选写入策略和追踪；保留 PostMessage 的简单调用方式。
+// 追踪 ID 通过返回的 Message.TraceID 读取。
+func (c *HTTPClient) PostMessageWithOptions(ctx context.Context, token string, input SendMessageInput) (Message, error) {
 	var resp httpMessageResponse
-	if err := target.validate(); err != nil {
+	if err := input.Target.validate(); err != nil {
 		return Message{}, fmt.Errorf("invalid target: %w", err)
 	}
-	if len(body) == 0 {
+	if len(input.Body) == 0 {
 		return Message{}, fmt.Errorf("body is required")
 	}
-	path := fmt.Sprintf("/nodes/%d/users/%d/messages", target.NodeID, target.UserID)
+	if err := input.SyncMode.validate(); err != nil {
+		return Message{}, err
+	}
+	path := fmt.Sprintf("/nodes/%d/users/%d/messages", input.Target.NodeID, input.Target.UserID)
 	err := c.doJSON(ctx, http.MethodPost, path, token, httpMessageRequest{
-		Body: body,
+		Body: input.Body, SyncMode: input.SyncMode, TraceRequested: input.TraceRequested,
 	}, &resp, http.StatusCreated, http.StatusOK)
 	if err != nil {
 		return Message{}, err
@@ -358,6 +373,7 @@ func (c *HTTPClient) PostPacket(ctx context.Context, token string, targetNodeID 
 	if targetNodeID != relayTarget.NodeID {
 		return fmt.Errorf("target node ID %d does not match target user node_id %d", targetNodeID, relayTarget.NodeID)
 	}
+	// 旧方法只返回 error，不要求上游提供可解析的受理正文。
 
 	path := fmt.Sprintf("/nodes/%d/users/%d/messages", relayTarget.NodeID, relayTarget.UserID)
 	return c.doJSON(ctx, http.MethodPost, path, token, httpMessageRequest{
@@ -365,6 +381,29 @@ func (c *HTTPClient) PostPacket(ctx context.Context, token string, targetNodeID 
 		DeliveryKind: "transient",
 		DeliveryMode: string(mode),
 	}, nil, http.StatusAccepted)
+}
+
+// PostPacketWithOptions 返回完整受理结果和 TraceID。HTTP 入口目前不支持
+// target_session；会话定向请使用长连接 SendPacket，避免静默丢弃定向要求。
+func (c *HTTPClient) PostPacketWithOptions(ctx context.Context, token string, input SendPacketInput) (RelayAccepted, error) {
+	if err := input.Target.validate(); err != nil {
+		return RelayAccepted{}, fmt.Errorf("invalid target: %w", err)
+	}
+	if len(input.Body) == 0 {
+		return RelayAccepted{}, fmt.Errorf("body is required")
+	}
+	if err := input.DeliveryMode.validatePacketMode(); err != nil {
+		return RelayAccepted{}, err
+	}
+	if !input.TargetSession.IsZero() {
+		return RelayAccepted{}, fmt.Errorf("HTTP send does not support target_session; use Client.SendPacket")
+	}
+	var result RelayAccepted
+	path := fmt.Sprintf("/nodes/%d/users/%d/messages", input.Target.NodeID, input.Target.UserID)
+	err := c.doJSON(ctx, http.MethodPost, path, token, httpMessageRequest{
+		Body: input.Body, DeliveryKind: "transient", DeliveryMode: string(input.DeliveryMode), TraceRequested: input.TraceRequested,
+	}, &result, http.StatusAccepted)
+	return result, err
 }
 
 // ListClusterNodes 通过 HTTP 接口查询集群中的所有节点列表。
@@ -438,7 +477,7 @@ func (c *HTTPClient) ListBlockedUsers(ctx context.Context, token string, owner U
 
 // GetUser 通过 HTTP 接口获取指定用户的详细信息。
 func (c *HTTPClient) GetUser(ctx context.Context, token string, target UserRef) (User, error) {
-	if err := target.validate(); err != nil {
+	if err := target.validateOptional(); err != nil {
 		return User{}, fmt.Errorf("invalid target: %w", err)
 	}
 	var resp httpUserResponse
@@ -533,7 +572,7 @@ func (c *HTTPClient) Metrics(ctx context.Context, token string) (string, error) 
 // key 为元数据键名，仅允许字母、数字、点、下划线、冒号和短横线。
 func (c *HTTPClient) GetUserMetadata(ctx context.Context, token string, owner UserRef, key string) (UserMetadata, error) {
 	var metadata UserMetadata
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return metadata, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := validateMetadataKey(key); err != nil {
@@ -551,7 +590,7 @@ func (c *HTTPClient) GetUserMetadata(ctx context.Context, token string, owner Us
 // key 为元数据键名，req 支持 value / typed_value 二选一和可选的过期时间。
 func (c *HTTPClient) UpsertUserMetadata(ctx context.Context, token string, owner UserRef, key string, req UpsertUserMetadataRequest) (UserMetadata, error) {
 	var metadata UserMetadata
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return metadata, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := validateMetadataKey(key); err != nil {
@@ -571,7 +610,7 @@ func (c *HTTPClient) UpsertUserMetadata(ctx context.Context, token string, owner
 // DeleteUserMetadata 通过 HTTP 接口删除用户或频道元数据（软删除）。
 func (c *HTTPClient) DeleteUserMetadata(ctx context.Context, token string, owner UserRef, key string) (UserMetadata, error) {
 	var metadata UserMetadata
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return metadata, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := validateMetadataKey(key); err != nil {
@@ -588,7 +627,7 @@ func (c *HTTPClient) DeleteUserMetadata(ctx context.Context, token string, owner
 // ScanUserMetadata 通过 HTTP 接口按前缀分页扫描用户或频道元数据。
 // req 包含前缀过滤条件、分页游标和每页限制数量。
 func (c *HTTPClient) ScanUserMetadata(ctx context.Context, token string, owner UserRef, req ScanUserMetadataRequest) (UserMetadataPage, error) {
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return UserMetadataPage{}, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := req.validate(); err != nil {
@@ -623,7 +662,7 @@ func (c *HTTPClient) ScanUserMetadata(ctx context.Context, token string, owner U
 // attachmentType 指定关系类型，configJSON 为可选的配置 JSON。
 func (c *HTTPClient) UpsertAttachment(ctx context.Context, token string, owner, subject UserRef, attachmentType AttachmentType, configJSON []byte) (Attachment, error) {
 	var attachment Attachment
-	if err := owner.validate(); err != nil {
+	if err := validateAttachmentOwner(owner, attachmentType, false); err != nil {
 		return attachment, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := subject.validate(); err != nil {
@@ -639,7 +678,7 @@ func (c *HTTPClient) UpsertAttachment(ctx context.Context, token string, owner, 
 // DeleteAttachment 通过 HTTP 接口删除用户之间的关联关系。
 func (c *HTTPClient) DeleteAttachment(ctx context.Context, token string, owner, subject UserRef, attachmentType AttachmentType) (Attachment, error) {
 	var attachment Attachment
-	if err := owner.validate(); err != nil {
+	if err := validateAttachmentOwner(owner, attachmentType, false); err != nil {
 		return attachment, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := subject.validate(); err != nil {
@@ -652,7 +691,7 @@ func (c *HTTPClient) DeleteAttachment(ctx context.Context, token string, owner, 
 
 // ListAttachments 通过 HTTP 接口查询用户指定类型的所有关联关系列表。
 func (c *HTTPClient) ListAttachments(ctx context.Context, token string, owner UserRef, attachmentType AttachmentType) ([]Attachment, error) {
-	if err := owner.validate(); err != nil {
+	if err := validateAttachmentOwner(owner, attachmentType, true); err != nil {
 		return nil, fmt.Errorf("invalid owner: %w", err)
 	}
 	var resp httpAttachmentsResponse
@@ -784,6 +823,7 @@ func messageFromHTTP(in httpMessageResponse) Message {
 		Sender:       in.Sender,
 		Body:         append([]byte(nil), in.Body...),
 		CreatedAtHLC: createdAt,
+		TraceID:      in.TraceID,
 	}
 }
 

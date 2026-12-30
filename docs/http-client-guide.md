@@ -14,7 +14,7 @@
 | 实时推送 | 不支持 | 支持 `MessagePushed` / `PacketPushed` |
 | 断线重连 | 不涉及 | 指数退避自动重连 |
 | 本地游标 | 不参与 | 通过 `CursorStore` 管理 |
-| Token 认证 | 每次请求携带 Bearer token | 首次登录通过首帧密码认证 |
+| Token 认证 | 每次请求携带独立 Bearer token | 首次首帧密码认证，WS/UDS 后续优先短期 reconnect token；与 HTTP 隔离 |
 | 适用场景 | 脚本、管理工具、初始化 | 实时业务客户端 |
 
 ## 创建客户端
@@ -65,6 +65,10 @@ token, err := httpClient.LoginByLoginNameWithPassword(ctx, "alice.login", turntf
 ```
 
 返回的 `token` 是 Bearer token，后续所有管理接口都需携带。
+
+`Client` 内缓存的 reconnect token 不能用作 HTTP Bearer，也不会自动进入任何 HTTP 请求。当前用户查询、元数据、订阅或黑名单 owner 可以传 `UserRef{}`，HTTP 以 `/nodes/0/users/0/...` 发送；半空/负数地址和省略频道管理/写入 owner 仍会拒绝。
+
+发送诊断使用 `PostMessageWithOptions(ctx, token, SendMessageInput{Target: target, Body: body, TraceRequested: true})`，读取 `Message.TraceID`；瞬时包使用 `PostPacketWithOptions(ctx, token, SendPacketInput{Target: target, Body: body, DeliveryMode: DeliveryModeBestEffort, TraceRequested: true})`，读取 `RelayAccepted.TraceID`。持久化输入另支持 `SyncMode`。默认不追踪，旧简单方法保持原签名。HTTP 入口当前不支持会话定向，非空 `TargetSession` 会报错，需用长连接 `SendPacket`。完整覆盖与剩余 helper 见 [功能清单](features.md)。
 
 ## 用户管理
 

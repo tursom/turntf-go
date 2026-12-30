@@ -2,7 +2,7 @@
 
 `turntf-go` 是 turntf 的 Go SDK，提供两条客户端能力线：
 
-- **`Client`**：基于 WebSocket + Protobuf 的长连接客户端，负责登录、请求响应匹配、自动重连、消息持久化回调、`session_ref` 和会话定向瞬时包。
+- **`Client`**：基于 WebSocket 或原生 Unix socket + Protobuf 的长连接客户端，负责登录、请求响应匹配、自动重连、消息持久化回调、`session_ref` 和会话定向瞬时包。
 - **`HTTPClient`**：基于 HTTP JSON 的轻量客户端，适合脚本、后台任务、初始化工具和调试场景。
 
 SDK 的目标不是简单映射 REST 或 protobuf 字段，而是将业务接入时最容易出错的部分收进统一实现中，例如：
@@ -119,6 +119,37 @@ func main() {
 }
 ```
 
+### 使用原生 Unix socket
+
+同机客户端设置 `UnixSocketPath` 即选择原生 UDS，`RealtimeStream` 选择普通 mode 1 或 realtime mode 2：
+
+```go
+client, err := turntf.NewClient(turntf.Config{
+	BaseURL:           "http://192.168.1.10:8080", // 仍必填，UDS 下仅供显式 HTTP helper 使用
+	UnixSocketPath:    "/run/turntf/client.sock",
+	UnixMaxFrameBytes: 1 << 20, // 0 也使用 1 MiB，允许 1..8 MiB
+	RealtimeStream:    true,    // false 为普通 mode 1
+	Credentials: turntf.Credentials{
+		NodeID: 4096, UserID: 1025,
+		Password: turntf.MustPlainPassword("alice-password"),
+	},
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer client.Close()
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+if err := client.Connect(ctx); err != nil {
+	log.Fatal(err)
+}
+if err := client.Ping(context.Background()); err != nil {
+	log.Fatal(err)
+}
+```
+
+登录与实时 RPC 直接走二进制 UDS，不发送 HTTP 登录；连接失败只重试 UDS。`client.HTTP()` 与显式 `client.Login*()` 仍访问 `BaseURL` 指向的 HTTP 服务。mode 2 的服务端仅接受 realtime 能力，不补发持久消息，使用 `SendPacket` 或 `SendStreamFrame` 等实时 API。详情见 [原生 Unix socket 接入](docs/unix-socket.md)。
+
 ### 使用 HTTPClient
 
 ```go
@@ -152,21 +183,50 @@ message, err := httpClient.PostMessage(ctx, token, turntf.UserRef{
 ### 长连接 Client
 
 - **生命周期**：`Connect`、`Close`、`CurrentLogin`、`Ping`
-- **持久化消息**：`SendMessage`、`WSListMessages`
+- **持久化消息**：`SendMessage`、`WSListMessages`；`SyncMode` 可选写入策略，`TraceRequested` 可选诊断并返回 `Message.TraceID`
 - **瞬时包**：`SendPacket`、`SendPacketToSession`
+- **专用字节流**：`SendStreamFrame`、`SendStreamFrameTracked`、`StreamHandler`、`StreamSendHandler`、`StreamMux` / `StreamConn`；保留独立协议和 tracked 语义
 - **用户管理**：`CreateUser`、`CreateChannel`、`ListUsers`、`WSListUsers`、`GetUser`、`UpdateUser`、`DeleteUser`
 - **关系管理**：`SubscribeChannel`、`UnsubscribeChannel`、`ListSubscriptions`
 - **黑名单**：`BlockUser`、`UnblockUser`、`ListBlockedUsers`
+- **元数据与附件**：四种 `*UserMetadata` 方法及 `WS*` 入口、`UpsertAttachment`、`DeleteAttachment`、`ListAttachments`
 - **运维与集群**：`ListClusterNodes`、`ListNodeLoggedInUsers`、`ResolveUserSessions`、`ListEvents`、`OperationsStatus`、`Metrics`
 
 ### HTTPClient
 
 - **登录**：`Login`、`LoginWithPassword`、`LoginByLoginName`、`LoginByLoginNameWithPassword`
-- **用户**：`CreateUser`、`CreateChannel`、`ListUsers`
-- **消息**：`ListMessages`、`PostMessage`、`PostPacket`
+- **用户**：`CreateUser`、`CreateChannel`、`ListUsers`、`GetUser`、`UpdateUser`、`DeleteUser`
+- **消息**：`ListMessages`、`PostMessage`、`PostPacket`、`PostMessageWithOptions`、`PostPacketWithOptions`；带选项方法可选择追踪并保留 `TraceID`
 - **集群**：`ListClusterNodes`、`ListNodeLoggedInUsers`
 - **关系**：`CreateSubscription`、`BlockUser`、`UnblockUser`、`ListBlockedUsers`
 - **通用 attachment**：`UpsertAttachment`、`DeleteAttachment`、`ListAttachments`
+- **元数据与运维**：四种 `*UserMetadata` 方法、`ListEvents`、`OperationsStatus`、`Metrics`
+
+### 重连、追踪与当前用户
+
+WS/UDS 首次使用密码，后续登录优先用短期 reconnect token，每次成功登录刷新缓存。到期或服务端未返回 token 时退回配置密码；`unauthorized` 清除 token 并停止自动重连，错误通过 `OnError` 报告，需要调用方新建 Client 显式密码登录。token 仅保存在 Client 内存，不传给 HTTP，也不暴露到 `LoginInfo`。
+
+```go
+msg, err := client.SendMessage(ctx, turntf.SendMessageInput{
+	Target: target, Body: []byte("diagnose"),
+	SyncMode: turntf.MessageSyncModeForceSync,
+	TraceRequested: true,
+})
+// 处理 err 后，通过 msg.TraceID 在管理平台查询诊断轨迹。
+packet, err := client.SendPacket(ctx, turntf.SendPacketInput{
+	Target: target, Body: []byte("diagnose"),
+	DeliveryMode: turntf.DeliveryModeBestEffort,
+	TraceRequested: true,
+})
+// packet.TraceID 保留瞬时包追踪结果，受理成功不代表送达。
+msg, err = httpClient.PostMessageWithOptions(ctx, token, turntf.SendMessageInput{
+	Target: target, Body: []byte("diagnose"), TraceRequested: true,
+})
+```
+
+查询自身用户/消息、元数据、订阅或黑名单 owner 可传 `UserRef{}`，由服务端解释为当前登录用户；半空和负数地址仍拒绝。频道管理/写入关系须显式 owner。消息与游标始终按 `(Recipient, NodeID, Seq)` 保存，不要合并不同收件人的同序号消息。内存游标存储重启即丢失，生产需提供持久化 `CursorStore`。
+
+完整公共 RPC、HTTP 差异、Relay、专用 Stream 与独立 `p2p/` 实验模块的覆盖和平台边界见 [功能清单](docs/features.md)。当前 SDK 不提供 ZeroMQ 适配；未实现的 datagram 设计不计入公共 API。
 
 ## 选型建议
 
@@ -184,7 +244,7 @@ message, err := httpClient.PostMessage(ctx, token, turntf.UserRef{
 
 补充说明：
 
-- `Client.Connect()` 仅依赖 `Config.Credentials` 进行 WebSocket 首帧登录，不需要 HTTP token。
+- `Client.Connect()` 仅依赖 `Config.Credentials` 进行所选传输的首帧登录，不需要 HTTP token。
 - `Client.Login()` 复用内置 `HTTPClient` 调用 `/auth/login`，便于在同一个对象上获取管理员 Bearer token。
 - WebSocket 和 HTTP 登录均支持两种选择器：旧的 `node_id + user_id + password`，以及新的 `login_name + password`。
 - `username` 仅为用户资料字段，不参与认证；认证前的解析只识别 `node_id/user_id` 或 `login_name`。
@@ -192,9 +252,11 @@ message, err := httpClient.PostMessage(ctx, token, turntf.UserRef{
 
 ## 文档导航
 
+- [功能清单](docs/features.md)：本轮协议同步、全部公共 RPC 对照、HTTP 差异与 Go 扩展边界。
 - [Go SDK 使用总览](docs/sdk-guide.md)：推荐首先阅读。覆盖定位、能力选型、配置项、生命周期、自动重连、错误处理、proto 生成约束。
 - [客户端全流程接入文档](docs/client-flow.md)：从创建用户、初始化本地游标到稳定收发消息的端到端流程。
 - [客户端 WebSocket 接口](docs/client-websocket.md)：`ClientEnvelope` / `ServerEnvelope` 级别的协议语义、`/ws/client` 与 `/ws/realtime` 边界。
+- [原生 Unix socket 接入](docs/unix-socket.md)：传输选择、帧限制、取消与关闭、重连及容器挂载示例。
 - [API 参考文档](docs/api-reference.md)：类型、方法、错误的完整参考。
 - [HTTP 客户端使用指南](docs/http-client-guide.md)：`HTTPClient` 的详细用法和注意事项。
 - [运维与上线手册](docs/operations.md)：上线、恢复、监控相关说明。
@@ -237,4 +299,7 @@ go run ./cmd/turntf-demo -f docs/examples/demo-cross-node.yaml
 
 ```bash
 go test ./...
+go test -race ./...
 ```
+
+`p2p/` 有独立 `go.mod`，在该目录运行 `GOWORK=off go test ./...` 和 `GOWORK=off go test -race ./...`。

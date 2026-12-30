@@ -71,6 +71,10 @@ message ServerEnvelope {
   }
 }
 
+message StreamFrameResult {
+  uint64 request_id = 1;
+}
+
 message StreamFrameRequest {
   uint64 request_id = 1;
   UserRef target = 2;
@@ -103,12 +107,17 @@ message LoginRequest {
   repeated MessageCursor seen_messages = 4;
   bool transient_only = 5;
   string protocol_version = 6;
+  // 短期重连凭据；提供时优先于 password 校验。
+  string reconnect_token = 7;
 }
 
 message LoginResponse {
   User user = 1;
   string protocol_version = 2;
   SessionRef session_ref = 3;
+  // 每次成功登录都会签发或刷新；仅用于后续长连接登录。
+  string reconnect_token = 4;
+  int64 reconnect_token_expires_at_unix = 5;
 }
 
 message SendMessageRequest {
@@ -121,6 +130,7 @@ message SendMessageRequest {
   ClientDeliveryMode delivery_mode = 5;
   ClientMessageSyncMode sync_mode = 6;
   SessionRef target_session = 7;
+  bool trace_requested = 8;
 }
 
 message SendMessageResponse {
@@ -131,6 +141,7 @@ message SendMessageResponse {
     Message message = 2;
     TransientAccepted transient_accepted = 3;
   }
+  string trace_id = 4;
 }
 
 message MessagePushed {
@@ -616,8 +627,4 @@ message PeerStatus {
   string last_discovered_at = 20;
   string last_connected_at = 21;
   string last_discovery_error = 22;
-}
-
-message StreamFrameResult {
-  uint64 request_id = 1;
 }

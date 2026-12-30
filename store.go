@@ -45,6 +45,7 @@ func (s *MemoryCursorStore) LoadSeenMessages(context.Context) ([]MessageCursor, 
 func (s *MemoryCursorStore) SaveMessage(_ context.Context, msg Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	msg.Body = append([]byte(nil), msg.Body...)
 	s.messages[msg.Cursor()] = msg
 	return nil
 }
@@ -55,7 +56,7 @@ func (s *MemoryCursorStore) SaveCursor(_ context.Context, cursor MessageCursor) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.messages[cursor]; !exists {
-		s.messages[cursor] = Message{NodeID: cursor.NodeID, Seq: cursor.Seq}
+		s.messages[cursor] = Message{Recipient: cursor.Recipient, NodeID: cursor.NodeID, Seq: cursor.Seq}
 	}
 	for _, existing := range s.order {
 		if existing == cursor {
@@ -79,5 +80,6 @@ func (s *MemoryCursorStore) Message(cursor MessageCursor) (Message, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	msg, ok := s.messages[cursor]
+	msg.Body = append([]byte(nil), msg.Body...)
 	return msg, ok
 }

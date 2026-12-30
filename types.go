@@ -18,7 +18,8 @@ type Credentials struct {
 }
 
 // UserRef 标识一个用户，由节点 ID 和用户 ID 组成。
-// 在调用 API 时，UserRef 的两个字段都必须非零。
+// 显式地址的两个字段都必须为正；支持当前用户的查询、元数据和订阅/黑名单
+// owner 参数允许 UserRef{}，具体限制见各方法文档。
 type UserRef struct {
 	NodeID int64 `json:"node_id"`
 	UserID int64 `json:"user_id"`
@@ -71,7 +72,7 @@ const maxUserMetadataLimit = 1000
 var metadataKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 
 // Message 表示一条已持久化的消息，包含发送者、接收者、消息体和 HLC 时间戳。
-// 消息通过 (NodeID, Seq) 唯一标识。
+// 消息通过 (Recipient, NodeID, Seq) 标识，不能合并不同收件人的同序号消息。
 type Message struct {
 	Recipient    UserRef `json:"recipient"`
 	NodeID       int64   `json:"node_id"`
@@ -79,6 +80,8 @@ type Message struct {
 	Sender       UserRef `json:"sender"`
 	Body         []byte  `json:"body"`
 	CreatedAtHLC string  `json:"created_at_hlc"`
+	// TraceID 是本次发送响应的诊断 ID；历史查询和推送不保证携带。
+	TraceID string `json:"trace_id,omitempty"`
 }
 
 // Packet 表示一条瞬时消息（非持久化），包含投递模式和可选的目标会话信息。
@@ -96,6 +99,8 @@ type Packet struct {
 
 // RelayAccepted 表示瞬时消息已被服务端接受并准备转发，包含转发目标信息。
 type RelayAccepted struct {
+	// TraceID 是发送响应的诊断 ID；不代表已经投递到目标。
+	TraceID       string       `json:"trace_id,omitempty"`
 	PacketID      uint64       `json:"packet_id"`
 	SourceNodeID  int64        `json:"source_node_id"`
 	TargetNodeID  int64        `json:"target_node_id"`
@@ -242,6 +247,12 @@ type MessageTrimStatus struct {
 	LastTrimmedAt string `json:"last_trimmed_at,omitempty"`
 }
 
+// EventLogTrimStatus 表示事件日志修剪状态，与消息修剪独立。
+type EventLogTrimStatus struct {
+	TrimmedTotal  int64  `json:"trimmed_total"`
+	LastTrimmedAt string `json:"last_trimmed_at,omitempty"`
+}
+
 // ProjectionStatus 表示事件投影（Projection）的处理状态。
 type ProjectionStatus struct {
 	PendingTotal int64  `json:"pending_total"`
@@ -288,14 +299,15 @@ type PeerStatus struct {
 // OperationsStatus 表示服务节点的运维状态，包括消息窗口、事件序列、写入门控、冲突统计、
 // 消息修剪、投影进度以及集群对等节点状态等综合信息。
 type OperationsStatus struct {
-	NodeID            int64             `json:"node_id"`
-	MessageWindowSize int32             `json:"message_window_size"`
-	LastEventSequence int64             `json:"last_event_sequence"`
-	WriteGateReady    bool              `json:"write_gate_ready"`
-	ConflictTotal     int64             `json:"conflict_total"`
-	MessageTrim       MessageTrimStatus `json:"message_trim"`
-	Projection        ProjectionStatus  `json:"projection"`
-	Peers             []PeerStatus      `json:"peers,omitempty"`
+	NodeID            int64              `json:"node_id"`
+	MessageWindowSize int32              `json:"message_window_size"`
+	LastEventSequence int64              `json:"last_event_sequence"`
+	WriteGateReady    bool               `json:"write_gate_ready"`
+	ConflictTotal     int64              `json:"conflict_total"`
+	MessageTrim       MessageTrimStatus  `json:"message_trim"`
+	EventLogTrim      EventLogTrimStatus `json:"event_log_trim"`
+	Projection        ProjectionStatus   `json:"projection"`
+	Peers             []PeerStatus       `json:"peers,omitempty"`
 }
 
 // DeleteUserResult 表示删除用户操作的结果，包含操作状态和被删除用户的引用。
@@ -316,6 +328,10 @@ type LoginInfo struct {
 type SendMessageInput struct {
 	Target UserRef
 	Body   []byte
+	// SyncMode 仅影响持久化写入；空值使用服务端默认策略。
+	SyncMode MessageSyncMode
+	// TraceRequested 显式采集诊断轨迹；结果从返回的 Message.TraceID 读取。
+	TraceRequested bool
 }
 
 // SendPacketInput 是发送瞬时消息（Packet）的请求参数。
@@ -326,6 +342,37 @@ type SendPacketInput struct {
 	Body          []byte
 	DeliveryMode  DeliveryMode
 	TargetSession SessionRef
+	// TraceRequested 的结果从返回的 RelayAccepted.TraceID 读取。
+	TraceRequested bool
+}
+
+// MessageSyncMode 控制持久化消息写入策略。Pebble 执行同步策略，SQLite 接受但忽略。
+type MessageSyncMode string
+
+const (
+	MessageSyncModeUnspecified MessageSyncMode = ""
+	MessageSyncModeForceSync   MessageSyncMode = "force_sync"
+	MessageSyncModeNoSync      MessageSyncMode = "no_sync"
+)
+
+func (m MessageSyncMode) validate() error {
+	switch m {
+	case MessageSyncModeUnspecified, MessageSyncModeForceSync, MessageSyncModeNoSync:
+		return nil
+	default:
+		return fmt.Errorf("invalid sync_mode %q", m)
+	}
+}
+
+func messageSyncModeToProto(m MessageSyncMode) pb.ClientMessageSyncMode {
+	switch m {
+	case MessageSyncModeForceSync:
+		return pb.ClientMessageSyncMode_CLIENT_MESSAGE_SYNC_MODE_FORCE_SYNC
+	case MessageSyncModeNoSync:
+		return pb.ClientMessageSyncMode_CLIENT_MESSAGE_SYNC_MODE_NO_SYNC
+	default:
+		return pb.ClientMessageSyncMode_CLIENT_MESSAGE_SYNC_MODE_UNSPECIFIED
+	}
 }
 
 // Reliability 表示 RelayConnection 的可靠性等级。
@@ -526,8 +573,8 @@ func validateLoginSelector(nodeID, userID int64, loginName string) (string, erro
 	if hasIDSelector == hasLoginNameSelector {
 		return "", fmt.Errorf("exactly one of (node_id,user_id) or login_name is required")
 	}
-	if hasIDSelector && (nodeID == 0 || userID == 0) {
-		return "", fmt.Errorf("both node_id and user_id are required")
+	if hasIDSelector && (nodeID <= 0 || userID <= 0) {
+		return "", fmt.Errorf("both node_id and user_id must be positive integers")
 	}
 	return normalized, nil
 }
@@ -556,13 +603,29 @@ func (p UserMetadataPage) HasMore() bool {
 }
 
 func (r UserRef) validate() error {
-	if r.NodeID == 0 {
-		return fmt.Errorf("node_id is required")
+	if r.NodeID <= 0 {
+		return fmt.Errorf("node_id must be a positive integer")
 	}
-	if r.UserID == 0 {
-		return fmt.Errorf("user_id is required")
+	if r.UserID <= 0 {
+		return fmt.Errorf("user_id must be a positive integer")
 	}
 	return nil
+}
+
+func (r UserRef) validateOptional() error {
+	if r.IsZero() {
+		return nil
+	}
+	return r.validate()
+}
+
+// 只有服务端明确支持的附件类型才允许省略 owner。部分地址仍须拒绝，
+// 不能被解释成当前用户；频道管理/写入必须给出频道地址。
+func validateAttachmentOwner(owner UserRef, kind AttachmentType, list bool) error {
+	if owner.IsZero() && (kind == AttachmentTypeChannelSubscription || kind == AttachmentTypeUserBlacklist || (list && kind == "")) {
+		return nil
+	}
+	return owner.validate()
 }
 
 // IsZero 判断 UserRef 是否为空（未设置任何值）。
@@ -1008,8 +1071,12 @@ func operationsStatusFromProto(in *pb.OperationsStatus) OperationsStatus {
 		WriteGateReady:    in.WriteGateReady,
 		ConflictTotal:     in.ConflictTotal,
 		MessageTrim:       messageTrimStatusFromProto(in.MessageTrim),
-		Projection:        projectionStatusFromProto(in.Projection),
-		Peers:             peers,
+		EventLogTrim: EventLogTrimStatus{
+			TrimmedTotal:  in.GetEventLogTrim().GetTrimmedTotal(),
+			LastTrimmedAt: in.GetEventLogTrim().GetLastTrimmedAt(),
+		},
+		Projection: projectionStatusFromProto(in.Projection),
+		Peers:      peers,
 	}
 }
 

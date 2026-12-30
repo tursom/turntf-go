@@ -76,7 +76,7 @@ err = httpClient.CreateSubscription(
 业务侧至少要持久化两类数据：
 
 - 消息本身
-- 已安全持久化的游标 `(node_id, seq)`
+- 已安全持久化的游标 `(recipient, node_id, seq)`，包括用户、频道或广播目标
 
 `CursorStore` 接口：
 
@@ -91,7 +91,7 @@ type CursorStore interface {
 推荐本地唯一键：
 
 ```text
-messages primary key: (node_id, seq)
+messages primary key: (recipient_node_id, recipient_user_id, node_id, seq)
 ```
 
 如果你只做本地演示，可先用内存实现：
@@ -144,7 +144,7 @@ if err := client.Connect(ctx); err != nil {
 `turntf-go` 会自动完成下面这条流程：
 
 1. 调 `LoadSeenMessages()`
-2. 拨号 `/ws/client` 或 `/ws/realtime`
+2. 拨号 `/ws/client`、`/ws/realtime` 或已配置的 UDS mode 1/2
 3. 发送首帧 `ClientEnvelope.login`
 4. 等待 `login_response` 并校验服务端确认为 `client-v1alpha5`
 5. 保存当前 `session_ref`
@@ -201,7 +201,7 @@ info, ok := client.CurrentLogin()
 
 - 让 `SaveMessage` 和 `SaveCursor` 都具备幂等性
 - 监控 `OnError()`，因为本地持久化失败会从这里暴露
-- 把 `(node_id, seq)` 作为客户端消息唯一标识
+- 把 `(recipient, node_id, seq)` 作为客户端消息唯一标识，不能跨接收者合并
 
 ## 7. 发送持久化消息
 
@@ -319,7 +319,9 @@ ClientEnvelope {
 }
 ```
 
-`seen_messages` 可以包含多个节点的游标；服务端会据此跳过这些已经持久化的消息。
+`seen_messages` 可以包含多个目标、多个生产节点的游标；服务端按 `(recipient, node_id, seq)` 跳过已经持久化的消息。旧游标省略 recipient 时只代表当前登录用户自己的收件箱。
+
+WS/UDS 重连自动使用内存缓存中未到期的 reconnect token，成功后刷新；已过期或缺失则使用配置密码。登录 `unauthorized` 清空缓存并停止自动重连，经 `OnError` 报告；业务需显式新建 Client 进行密码登录。重连 token 与 HTTP Bearer 隔离。发送追踪、当前用户空选择器及平台扩展见 [功能清单](features.md)。
 
 ## 11. HTTP 与 WebSocket 的职责分工
 

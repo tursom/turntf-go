@@ -29,6 +29,8 @@
 - `Config.RealtimeStream = false` -> `/ws/client`
 - `Config.RealtimeStream = true` -> `/ws/realtime`
 
+配置 `UnixSocketPath` 后改为原生 UDS，mode 1/2 对应上述普通/实时能力，协议与认证共用；详见 [UDS 接入](unix-socket.md)。当前 Go SDK 没有 ZeroMQ 传输适配器。
+
 ## Envelope 结构
 
 `client.proto` 里的顶层 oneof 如下：
@@ -59,6 +61,7 @@ message ClientEnvelope {
     DeleteUserMetadataRequest delete_user_metadata = 21;
     ScanUserMetadataRequest scan_user_metadata = 22;
     ListUsersRequest list_users = 23;
+    StreamFrameRequest stream_frame = 26;
   }
 }
 ```
@@ -91,6 +94,8 @@ message ServerEnvelope {
     DeleteUserMetadataResponse delete_user_metadata_response = 23;
     ScanUserMetadataResponse scan_user_metadata_response = 24;
     ListUsersResponse list_users_response = 25;
+    StreamFramePushed stream_frame = 26;
+    StreamFrameResult stream_frame_result = 27;
   }
 }
 ```
@@ -143,6 +148,7 @@ ClientEnvelope {
 - `protocol_version`：SDK 内部固定发送 `client-v1alpha5`，不提供配置项；初连和自动重连都会携带
 - `seen_messages`：客户端已经安全持久化的消息游标集合
 - `transient_only`：为 `true` 时跳过持久化消息补发和后续持久化消息推送，但仍可接收瞬时包
+- `reconnect_token`：有效短期凭据替代密码，同一用户选择器保持不变；SDK 仅在本地未到期时发送，不与密码同时发送
 
 ### 登录响应
 
@@ -173,6 +179,8 @@ ServerEnvelope {
 
 SDK 会先确认 `LoginResponse.protocol_version` 精确等于 `client-v1alpha5`，再保存连接状态、`session_ref` 并触发 `OnLogin`。空值或其他版本会返回 `*ProtocolError`，关闭当前连接并停止自动重连。
 
+成功响应的 `reconnect_token` 和 `reconnect_token_expires_at_unix` 由 WS/UDS 共用的生成字段缓存逻辑读取，每次成功登录覆盖。过期或缺失则使用配置密码。凭据仅存于该 Client 内存，不进入 HTTP 请求或 `LoginInfo`。
+
 ### 登录失败
 
 登录失败时，服务端返回：
@@ -186,14 +194,14 @@ ServerEnvelope {
 }
 ```
 
-随后关闭连接。`turntf-go` 在登录阶段收到 `unauthorized` 或 `unsupported_protocol_version` 时都会停止自动重连；后者保持为 `*ServerError`。
+随后关闭连接。`turntf-go` 在登录阶段收到 `unauthorized` 或 `unsupported_protocol_version` 时都会停止自动重连，并通过 `OnError` 报告 `*ServerError`。`unauthorized` 同时清空 token；服务端不会自动回退密码，调用方需显式新建 Client 发起密码登录。
 
 ## `seen_messages`、游标和 `AckMessage`
 
 客户端可靠恢复的关键不是“服务端记住了哪些 ack”，而是：
 
 1. 本地先把消息安全落库
-2. 本地记录 `(node_id, seq)` 游标
+2. 本地记录 `(recipient, node_id, seq)` 游标
 3. 重连登录时重新带上 `seen_messages`
 
 游标定义：
@@ -202,6 +210,7 @@ ServerEnvelope {
 message MessageCursor {
   int64 node_id = 1;
   int64 seq = 2;
+  UserRef recipient = 3;
 }
 ```
 
@@ -210,7 +219,7 @@ message MessageCursor {
 ```protobuf
 ClientEnvelope {
   ack_message: AckMessage {
-    cursor: { node_id: 4096, seq: 3 }
+    cursor: { recipient: { node_id: 4096, user_id: 1025 }, node_id: 4096, seq: 3 }
   }
 }
 ```
@@ -219,6 +228,7 @@ ClientEnvelope {
 
 - `AckMessage` 只影响当前连接内的内存去重集合
 - `AckMessage` 不会替代 `seen_messages`
+- 不同用户、频道或广播即使生产节点/序号相同也必须分开保存；旧游标省略 recipient 时只代表登录用户自己的收件箱
 - 瞬时包没有 `(node_id, seq)`，因此完全不参与 ack / 重放
 
 ## 接收持久化消息
@@ -247,7 +257,7 @@ ServerEnvelope {
 
 处理顺序建议：
 
-1. 按 `(node_id, seq)` 做本地幂等检查
+1. 按 `(recipient, node_id, seq)` 做本地幂等检查
 2. 保存完整消息
 3. 保存游标
 4. 连接仍在时发送 `AckMessage`
@@ -322,7 +332,8 @@ ServerEnvelope {
 
 - 持久化消息成功后，服务端返回完整 `Message`
 - 高层 `turntf-go.Client.SendMessage()` 会把这条返回消息也交给本地 `CursorStore`
-- proto 中存在 `sync_mode` 字段，但当前高层 Go SDK 没有暴露对应配置，默认让服务端使用自身的同步策略
+- `SendMessageInput.SyncMode` 映射 `sync_mode`，可选 force_sync / no_sync，空值使用服务端默认策略
+- `SendMessageInput.TraceRequested` 与 `SendPacketInput.TraceRequested` 映射 `trace_requested`；成功响应的 `trace_id` 分别保存在 `Message.TraceID` 和 `RelayAccepted.TraceID`，默认不采集
 
 ### 瞬时包
 
@@ -366,6 +377,8 @@ ServerEnvelope {
 `transient_accepted` 的语义是“当前节点已经接受了这次瞬时路由请求”，不是最终送达确认。
 
 ## 查询与管理 RPC
+
+`GetUser`、`WSListMessages` 和四种元数据方法允许 `UserRef{}` 表示当前用户。附件列表允许空 owner，类型只能为空、订阅或黑名单；附件写入/删除只对订阅、黑名单允许空 owner，频道管理/写入必须显式 owner。半空、负数地址仍会拒绝。完整方法对照见 [功能清单](features.md)。
 
 ### 实际存在的 proto 消息
 
@@ -506,6 +519,7 @@ ServerEnvelope {
 允许：
 
 - `send_message` 的 transient 形式
+- 独立 `stream_frame`，对应 `StreamFramePushed` / `StreamFrameResult`
 - `list_cluster_nodes`
 - `list_node_logged_in_users`
 - `resolve_user_sessions`
@@ -529,6 +543,10 @@ ServerEnvelope {
 - `metrics`
 
 如果你只是把 `LoginRequest.transient_only=true` 发到 `/ws/client`，并不会触发这些 RPC 限制；这和 `/ws/realtime` 是两套不同边界。
+
+## 专用 StreamFrame
+
+专用字节流使用独立 StreamFrame 请求与推送，保留 Open/OpenAck/Data/Ack/Resume/Close、epoch、offset 与窗口。`SendStreamFrame` 只等待写入；`SendStreamFrameTracked` 返回 request ID，服务端结果由 `StreamSendHandler` 异步接收，有 pending 上限，断线/关闭会失败清理。它不经 `SendMessage` 或 `TransientAccepted`，也不等于尚未实现的 datagram 公共 API。
 
 ## Ping / Pong
 

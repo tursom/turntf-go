@@ -71,6 +71,12 @@ func (NopHandler) OnDisconnect(context.Context, error) {}
 type Config struct {
 	// BaseURL 是服务端基础地址，格式如 "http://localhost:8080"，必填。
 	BaseURL string
+	// UnixSocketPath 非空时通过原生 Unix socket 连接，不回退 WebSocket。
+	// BaseURL 仍必填，此时仅供显式 HTTP helper 调用。
+	UnixSocketPath string
+	// UnixMaxFrameBytes 是 UDS 双向 Protobuf 帧上限，0 使用 1 MiB，允许 1..8 MiB。
+	// 未配置 UnixSocketPath 时忽略此字段。
+	UnixMaxFrameBytes int
 	// Credentials 是用户登录凭据，必填。
 	Credentials Credentials
 	// CursorStore 是消息游标持久化存储，用于消息去重。默认为 NewMemoryCursorStore()。
@@ -87,7 +93,7 @@ type Config struct {
 	InitialReconnectDelay time.Duration
 	// MaxReconnectDelay 最大重连等待时间（指数退避上限），默认为 30 秒。
 	MaxReconnectDelay time.Duration
-	// PingInterval WebSocket ping 间隔，默认为 30 秒。
+	// PingInterval 应用层 Ping 间隔，默认为 30 秒，适用于两种传输。
 	PingInterval time.Duration
 	// RequestTimeout RPC 请求超时时间，默认为 10 秒。
 	RequestTimeout time.Duration
@@ -95,13 +101,13 @@ type Config struct {
 	AckMessages bool
 	// TransientOnly 是否仅接收瞬时消息（不接收持久化消息推送），默认为 false。
 	TransientOnly bool
-	// RealtimeStream 是否使用实时流通道（/ws/realtime），默认为 false（使用 /ws/client）。
+	// RealtimeStream 选择 /ws/realtime 或 UDS mode 2；默认 /ws/client 或 UDS mode 1。
 	RealtimeStream bool
 	// StreamSendPendingLimit limits tracked sends awaiting a server result. Defaults to 1024.
 	StreamSendPendingLimit int
 }
 
-// Client 是 WebSocket 客户端，管理与服务端的长连接、消息收发、自动重连和 RPC 请求。
+// Client 管理 WebSocket 或原生 UDS 长连接、消息收发、自动重连和 RPC 请求。
 // 使用 NewClient 创建实例后，通过 Connect 建立连接，通过 Handler 接口接收事件推送。
 type Client struct {
 	cfg Config
@@ -120,12 +126,14 @@ type Client struct {
 
 	writeMu sync.Mutex
 
-	stateMu       sync.RWMutex
-	conn          *websocket.Conn
-	authenticated bool
-	closed        bool
-	stopReconnect bool
-	loginInfo     LoginInfo
+	stateMu                 sync.RWMutex
+	conn                    clientTransport
+	authenticated           bool
+	closed                  bool
+	stopReconnect           bool
+	loginInfo               LoginInfo
+	reconnectToken          string
+	reconnectTokenExpiresAt int64
 
 	pendingMu sync.Mutex
 	pending   map[uint64]chan requestResult
@@ -144,7 +152,7 @@ type requestResult struct {
 	err   error
 }
 
-// NewClient 创建并返回一个新的 WebSocket Client 实例。
+// NewClient 创建并返回一个新的长连接 Client 实例。
 // cfg 为必填配置，其中 BaseURL 和 Credentials 为必填项。
 // 未设置的可选字段（如 CursorStore、Handler、超时等）将使用合理的默认值。
 func NewClient(cfg Config) (*Client, error) {
@@ -153,6 +161,14 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	if err := cfg.Credentials.validate(); err != nil {
 		return nil, fmt.Errorf("invalid credentials: %w", err)
+	}
+	if cfg.UnixSocketPath != "" {
+		if cfg.UnixMaxFrameBytes == 0 {
+			cfg.UnixMaxFrameBytes = defaultUnixMaxFrameBytes
+		}
+		if cfg.UnixMaxFrameBytes < 1 || cfg.UnixMaxFrameBytes > 8<<20 {
+			return nil, fmt.Errorf("UnixMaxFrameBytes must be in 1..8388608")
+		}
 	}
 	if cfg.CursorStore == nil {
 		cfg.CursorStore = NewMemoryCursorStore()
@@ -357,8 +373,9 @@ func (c *Client) ScanUserMetadata(ctx context.Context, token string, owner UserR
 	return c.WSScanUserMetadata(ctx, owner, req)
 }
 
-// Connect 启动 WebSocket 连接并阻塞等待首次连接成功或失败。
+// Connect 启动长连接并阻塞等待首次连接成功或失败。
 // 首次连接成功后，客户端会自动处理重连（如果配置启用）。ctx 可用于超时控制。
+// UDS 模式下等待首次连接时 ctx 取消或到期会关闭客户端；连接成功后的生命周期由 Close 控制。
 func (c *Client) Connect(ctx context.Context) error {
 	c.startOnce.Do(func() {
 		c.started.Store(true)
@@ -369,11 +386,15 @@ func (c *Client) Connect(ctx context.Context) error {
 	case err := <-c.firstConnect:
 		return err
 	case <-ctx.Done():
+		// UDS 的首次连接取消也终止拨号/登录中的 I/O，避免后台遗留连接。
+		if c.cfg.UnixSocketPath != "" {
+			_ = c.Close()
+		}
 		return ctx.Err()
 	}
 }
 
-// Close 关闭客户端，断开 WebSocket 连接并停止重连。
+// Close 关闭客户端，断开长连接并停止重连。
 // 方法会等待所有内部 goroutine 退出后返回。已关闭的客户端可安全重复调用。
 func (c *Client) Close() error {
 	started := c.started.Load()
@@ -404,7 +425,7 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// Ping 发送 WebSocket ping 请求给服务端，用于检测连接活性。
+// Ping 发送应用层 Protobuf Ping 请求给服务端，用于检测连接活性。
 // 返回服务端的响应错误（如果有）。
 func (c *Client) Ping(ctx context.Context) error {
 	res, conn, err := c.rpcOnTransport(ctx, func(requestID uint64) *pb.ClientEnvelope {
@@ -431,14 +452,19 @@ func (c *Client) SendMessage(ctx context.Context, input SendMessageInput) (Messa
 	if len(input.Body) == 0 {
 		return zero, fmt.Errorf("body is required")
 	}
+	if err := input.SyncMode.validate(); err != nil {
+		return zero, err
+	}
 
 	res, err := c.rpc(ctx, func(requestID uint64) *pb.ClientEnvelope {
 		return &pb.ClientEnvelope{
 			Body: &pb.ClientEnvelope_SendMessage{
 				SendMessage: &pb.SendMessageRequest{
-					RequestId: requestID,
-					Target:    userRefToProto(input.Target),
-					Body:      append([]byte(nil), input.Body...),
+					RequestId:      requestID,
+					Target:         userRefToProto(input.Target),
+					Body:           append([]byte(nil), input.Body...),
+					SyncMode:       messageSyncModeToProto(input.SyncMode),
+					TraceRequested: input.TraceRequested,
 				},
 			},
 		}
@@ -480,12 +506,13 @@ func (c *Client) SendPacket(ctx context.Context, input SendPacketInput) (RelayAc
 		return &pb.ClientEnvelope{
 			Body: &pb.ClientEnvelope_SendMessage{
 				SendMessage: &pb.SendMessageRequest{
-					RequestId:     requestID,
-					Target:        userRefToProto(input.Target),
-					Body:          append([]byte(nil), input.Body...),
-					DeliveryKind:  pb.ClientDeliveryKind_CLIENT_DELIVERY_KIND_TRANSIENT,
-					DeliveryMode:  deliveryModeToProto(input.DeliveryMode),
-					TargetSession: sessionRefToProto(input.TargetSession),
+					RequestId:      requestID,
+					Target:         userRefToProto(input.Target),
+					Body:           append([]byte(nil), input.Body...),
+					DeliveryKind:   pb.ClientDeliveryKind_CLIENT_DELIVERY_KIND_TRANSIENT,
+					DeliveryMode:   deliveryModeToProto(input.DeliveryMode),
+					TargetSession:  sessionRefToProto(input.TargetSession),
+					TraceRequested: input.TraceRequested,
 				},
 			},
 		}
@@ -514,8 +541,8 @@ func (c *Client) SendPacketToSession(ctx context.Context, target UserRef, target
 	})
 }
 
-// SendStreamFrame sends one recoverable stream frame through the realtime transient path.
-// The frame remains opaque to the server and mesh, so existing clients and Relay fallback stay compatible.
+// SendStreamFrame 通过独立 StreamFrameRequest 发送专用流帧，使用 request_id=0。
+// 返回成功仅表示写入；需要服务端路由结果时使用 SendStreamFrameTracked。
 func (c *Client) SendStreamFrame(ctx context.Context, target UserRef, targetSession SessionRef, frame StreamFrame, mode DeliveryMode) (RelayAccepted, error) {
 	_ = mode // stream delivery has its own forwarding semantics
 	if err := target.validate(); err != nil {
@@ -585,7 +612,7 @@ func streamFrameRequest(requestID uint64, target UserRef, targetSession SessionR
 // GetUser 通过 WebSocket RPC 查询指定用户的详细信息。
 func (c *Client) GetUser(ctx context.Context, target UserRef) (User, error) {
 	var zero User
-	if err := target.validate(); err != nil {
+	if err := target.validateOptional(); err != nil {
 		return zero, fmt.Errorf("invalid user: %w", err)
 	}
 
@@ -676,7 +703,7 @@ func (c *Client) DeleteUser(ctx context.Context, target UserRef) (DeleteUserResu
 // 与 GetUserMetadata 功能相同，但直接调用 WebSocket 底层方法；返回值只包含原始 Value 字节。
 func (c *Client) WSGetUserMetadata(ctx context.Context, owner UserRef, key string) (UserMetadata, error) {
 	var zero UserMetadata
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return zero, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := validateMetadataKey(key); err != nil {
@@ -709,7 +736,7 @@ func (c *Client) WSGetUserMetadata(ctx context.Context, owner UserRef, key strin
 // 与 UpsertUserMetadata 功能相同，但直接调用 WebSocket 底层方法；只支持 Value 原始字节。
 func (c *Client) WSUpsertUserMetadata(ctx context.Context, owner UserRef, key string, req UpsertUserMetadataRequest) (UserMetadata, error) {
 	var zero UserMetadata
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return zero, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := validateMetadataKey(key); err != nil {
@@ -747,7 +774,7 @@ func (c *Client) WSUpsertUserMetadata(ctx context.Context, owner UserRef, key st
 // 与 DeleteUserMetadata 功能相同，但直接调用 WebSocket 底层方法。
 func (c *Client) WSDeleteUserMetadata(ctx context.Context, owner UserRef, key string) (UserMetadata, error) {
 	var zero UserMetadata
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return zero, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := validateMetadataKey(key); err != nil {
@@ -780,7 +807,7 @@ func (c *Client) WSDeleteUserMetadata(ctx context.Context, owner UserRef, key st
 // 与 ScanUserMetadata 功能相同，但直接调用 WebSocket 底层方法；返回值只包含原始 Value 字节。
 func (c *Client) WSScanUserMetadata(ctx context.Context, owner UserRef, req ScanUserMetadataRequest) (UserMetadataPage, error) {
 	var zero UserMetadataPage
-	if err := owner.validate(); err != nil {
+	if err := owner.validateOptional(); err != nil {
 		return zero, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := req.validate(); err != nil {
@@ -819,7 +846,7 @@ func (c *Client) WSScanUserMetadata(ctx context.Context, owner UserRef, req Scan
 // UpsertAttachment 通过 WebSocket RPC 创建或更新用户之间的关联关系（如频道订阅、黑名单等）。
 func (c *Client) UpsertAttachment(ctx context.Context, owner, subject UserRef, attachmentType AttachmentType, configJSON []byte) (Attachment, error) {
 	var zero Attachment
-	if err := owner.validate(); err != nil {
+	if err := validateAttachmentOwner(owner, attachmentType, false); err != nil {
 		return zero, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := subject.validate(); err != nil {
@@ -851,7 +878,7 @@ func (c *Client) UpsertAttachment(ctx context.Context, owner, subject UserRef, a
 // DeleteAttachment 通过 WebSocket RPC 删除用户之间的关联关系。
 func (c *Client) DeleteAttachment(ctx context.Context, owner, subject UserRef, attachmentType AttachmentType) (Attachment, error) {
 	var zero Attachment
-	if err := owner.validate(); err != nil {
+	if err := validateAttachmentOwner(owner, attachmentType, false); err != nil {
 		return zero, fmt.Errorf("invalid owner: %w", err)
 	}
 	if err := subject.validate(); err != nil {
@@ -881,7 +908,7 @@ func (c *Client) DeleteAttachment(ctx context.Context, owner, subject UserRef, a
 
 // ListAttachments 通过 WebSocket RPC 查询用户指定类型的所有关联关系列表。
 func (c *Client) ListAttachments(ctx context.Context, owner UserRef, attachmentType AttachmentType) ([]Attachment, error) {
-	if err := owner.validate(); err != nil {
+	if err := validateAttachmentOwner(owner, attachmentType, true); err != nil {
 		return nil, fmt.Errorf("invalid owner: %w", err)
 	}
 	res, err := c.rpc(ctx, func(requestID uint64) *pb.ClientEnvelope {
@@ -1010,7 +1037,7 @@ func (c *Client) ListBlockedUsers(ctx context.Context, token string, owner UserR
 // WSListMessages 通过 WebSocket RPC 查询指定用户的消息列表。
 // 与 ListMessages 功能相同，但直接调用 WebSocket 底层方法。
 func (c *Client) WSListMessages(ctx context.Context, target UserRef, limit int) ([]Message, error) {
-	if err := target.validate(); err != nil {
+	if err := target.validateOptional(); err != nil {
 		return nil, fmt.Errorf("invalid target: %w", err)
 	}
 
@@ -1225,6 +1252,9 @@ func (c *Client) run() {
 		if c.isClosed() || !c.shouldRetry(err) {
 			c.signalFirstConnect(err)
 			c.failAllPending(err)
+			if !c.isClosed() {
+				c.cfg.Handler.OnError(c.ctx, err)
+			}
 			return
 		}
 
@@ -1278,6 +1308,7 @@ func (c *Client) connectAndServe() error {
 	for _, cursor := range seen {
 		loginEnv.GetLogin().SeenMessages = append(loginEnv.GetLogin().SeenMessages, cursorToProto(cursor))
 	}
+	c.applyReconnectToken(loginEnv.GetLogin())
 	if err := c.writeProto(c.ctx, conn, loginEnv); err != nil {
 		conn.Close(websocket.StatusInternalError, "login write failed")
 		return err
@@ -1296,6 +1327,11 @@ func (c *Client) connectAndServe() error {
 	}
 
 	c.stateMu.Lock()
+	if c.closed {
+		c.stateMu.Unlock()
+		_ = conn.CloseNow()
+		return ErrClosed
+	}
 	c.conn = conn
 	c.authenticated = true
 	c.loginInfo = loginResp
@@ -1326,7 +1362,10 @@ func (c *Client) connectAndServe() error {
 	return readErr
 }
 
-func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
+func (c *Client) dial(ctx context.Context) (clientTransport, error) {
+	if c.cfg.UnixSocketPath != "" {
+		return dialUnixTransport(ctx, c.cfg.UnixSocketPath, c.cfg.UnixMaxFrameBytes, c.cfg.RealtimeStream)
+	}
 	wsURL, err := websocketURL(c.cfg.BaseURL, c.cfg.RealtimeStream)
 	if err != nil {
 		return nil, err
@@ -1360,6 +1399,7 @@ func (c *Client) expectLogin(env *pb.ServerEnvelope) (LoginInfo, error) {
 				clientProtocolVersion,
 			)}
 		}
+		c.saveReconnectToken(body.LoginResponse)
 		return LoginInfo{
 			User:            userFromProto(body.LoginResponse.User),
 			ProtocolVersion: body.LoginResponse.ProtocolVersion,
@@ -1368,6 +1408,11 @@ func (c *Client) expectLogin(env *pb.ServerEnvelope) (LoginInfo, error) {
 	case *pb.ServerEnvelope_Error:
 		c.stateMu.Lock()
 		c.stopReconnect = body.Error.Code == "unauthorized" || body.Error.Code == "unsupported_protocol_version"
+		if body.Error.Code == "unauthorized" {
+			// 服务端不会在 token 失效时回退密码。清除缓存并停止此 Client，
+			// 由调用方显式创建新 Client 发起密码登录，避免自动盲重试。
+			c.reconnectToken, c.reconnectTokenExpiresAt = "", 0
+		}
 		c.stateMu.Unlock()
 		return LoginInfo{}, &ServerError{
 			Code:      body.Error.Code,
@@ -1379,7 +1424,7 @@ func (c *Client) expectLogin(env *pb.ServerEnvelope) (LoginInfo, error) {
 	}
 }
 
-func (c *Client) readLoop(conn *websocket.Conn) error {
+func (c *Client) readLoop(conn clientTransport) error {
 	for {
 		env, err := c.readProto(c.ctx, conn)
 		if err != nil {
@@ -1454,9 +1499,12 @@ func (c *Client) handleServerEnvelope(env *pb.ServerEnvelope) error {
 				res.err = err
 				break
 			}
+			msg.TraceID = body.SendMessageResponse.TraceId
 			res.value = msg
 		case *pb.SendMessageResponse_TransientAccepted:
-			res.value = relayAcceptedFromProto(inner.TransientAccepted)
+			accepted := relayAcceptedFromProto(inner.TransientAccepted)
+			accepted.TraceID = body.SendMessageResponse.TraceId
+			res.value = accepted
 		default:
 			res.err = &ProtocolError{Message: "empty send_message_response"}
 		}
@@ -1530,7 +1578,7 @@ func (c *Client) sendEnvelope(ctx context.Context, env *pb.ClientEnvelope) error
 	return err
 }
 
-func (c *Client) sendEnvelopeOnTransport(ctx context.Context, env *pb.ClientEnvelope) (*websocket.Conn, error) {
+func (c *Client) sendEnvelopeOnTransport(ctx context.Context, env *pb.ClientEnvelope) (clientTransport, error) {
 	c.stateMu.RLock()
 	conn := c.conn
 	closed := c.closed
@@ -1546,26 +1594,30 @@ func (c *Client) sendEnvelopeOnTransport(ctx context.Context, env *pb.ClientEnve
 	return conn, c.writeProtoOnTransport(ctx, conn, env)
 }
 
-func (c *Client) writeProto(ctx context.Context, conn *websocket.Conn, msg proto.Message) error {
+func (c *Client) writeProto(ctx context.Context, conn clientTransport, msg proto.Message) error {
 	payload, err := proto.Marshal(msg)
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	if _, unix := conn.(*unixTransport); !unix {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return c.writeProtoPayload(ctx, conn, payload)
 }
 
-func (c *Client) writeProtoOnTransport(ctx context.Context, conn *websocket.Conn, msg proto.Message) error {
+func (c *Client) writeProtoOnTransport(ctx context.Context, conn clientTransport, msg proto.Message) error {
 	payload, err := proto.Marshal(msg)
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	if _, unix := conn.(*unixTransport); !unix {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+	}
 
 	// A transport can be replaced while this frame waits in the single-writer queue.
 	c.stateMu.RLock()
@@ -1584,14 +1636,27 @@ func (c *Client) writeProtoOnTransport(ctx context.Context, conn *websocket.Conn
 	return c.writeProtoPayload(ctx, conn, payload)
 }
 
-func (c *Client) writeProtoPayload(ctx context.Context, conn *websocket.Conn, payload []byte) error {
+func (c *Client) writeProtoPayload(ctx context.Context, conn clientTransport, payload []byte) error {
 	// websocket 会在写 context 取消时关闭整条连接。Relay 的异步 ACK
 	// 可能与会话关闭并发；单个 RPC 的取消不能终止共享连接上的帧写入。
 	// 开始写后只受客户端生命周期和独立写超时约束，RPC 等待仍使用调用方 ctx。
 	writeCtx, cancel := context.WithTimeout(c.ctx, c.cfg.RequestTimeout)
 	defer cancel()
+	if _, unix := conn.(*unixTransport); unix {
+		// UDS 写入遵循调用方期限；生命周期取消同样立即打断。
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		if deadline, ok := ctx.Deadline(); ok {
+			var deadlineCancel context.CancelFunc
+			writeCtx, deadlineCancel = context.WithDeadline(writeCtx, deadline)
+			defer deadlineCancel()
+		}
+	}
 	if err := conn.Write(writeCtx, websocket.MessageBinary, payload); err != nil {
 		c.invalidateTransport(conn)
+		if _, unix := conn.(*unixTransport); unix && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	return nil
@@ -1599,7 +1664,7 @@ func (c *Client) writeProtoPayload(ctx context.Context, conn *websocket.Conn, pa
 
 // invalidateTransport only tears down the connection generation that failed.
 // Closing it wakes the serve loop when its read side has not observed the loss.
-func (c *Client) invalidateTransport(conn *websocket.Conn) {
+func (c *Client) invalidateTransport(conn clientTransport) {
 	c.stateMu.Lock()
 	if c.conn != conn {
 		c.stateMu.Unlock()
@@ -1613,7 +1678,7 @@ func (c *Client) invalidateTransport(conn *websocket.Conn) {
 	conn.CloseNow()
 }
 
-func (c *Client) invalidatePingTransport(conn *websocket.Conn, err error) {
+func (c *Client) invalidatePingTransport(conn clientTransport, err error) {
 	if conn == nil || err == nil {
 		return
 	}
@@ -1626,7 +1691,7 @@ func (c *Client) invalidatePingTransport(conn *websocket.Conn, err error) {
 	c.invalidateTransport(conn)
 }
 
-func (c *Client) readProto(ctx context.Context, conn *websocket.Conn) (*pb.ServerEnvelope, error) {
+func (c *Client) readProto(ctx context.Context, conn clientTransport) (*pb.ServerEnvelope, error) {
 	_, payload, err := conn.Read(ctx)
 	if err != nil {
 		return nil, &ConnectionError{Op: "read", Err: err}
@@ -1683,7 +1748,7 @@ func (c *Client) rpc(ctx context.Context, build func(uint64) *pb.ClientEnvelope)
 	return res, err
 }
 
-func (c *Client) rpcOnTransport(ctx context.Context, build func(uint64) *pb.ClientEnvelope) (requestResult, *websocket.Conn, error) {
+func (c *Client) rpcOnTransport(ctx context.Context, build func(uint64) *pb.ClientEnvelope) (requestResult, clientTransport, error) {
 	requestID := c.nextRequestID()
 	resultCh, err := c.registerPending(requestID)
 	if err != nil {

@@ -72,11 +72,13 @@ import turntf "github.com/tursom/turntf-go"
 
 ### `Config`
 
-`NewClient()` 的唯一参数，配置 WebSocket 长连接客户端的所有行为。
+`NewClient()` 的唯一参数，配置 WebSocket 或原生 UDS 长连接客户端的行为。
 
 ```go
 type Config struct {
     BaseURL               string
+    UnixSocketPath        string
+    UnixMaxFrameBytes     int
     Credentials           Credentials
     CursorStore           CursorStore
     Handler               Handler
@@ -97,13 +99,15 @@ type Config struct {
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `BaseURL` | `string` | 服务端 HTTP 地址，如 `"http://127.0.0.1:8080"`，SDK 自动转换为 WebSocket URL |
-| `Credentials` | `Credentials` | WebSocket 首帧登录身份 |
+| `BaseURL` | `string` | 服务端 HTTP 地址，如 `"http://127.0.0.1:8080"`；WS 模式自动转换为 WebSocket URL，UDS 模式仅供显式 HTTP helper 使用，仍必填 |
+| `Credentials` | `Credentials` | 所选传输的首帧登录身份 |
 
 **可选字段与默认值：**
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
+| `UnixSocketPath` | `""` | 非空即使用原生 UDS，不回退 WS；相对路径以进程工作目录为准 |
+| `UnixMaxFrameBytes` | `0`（启用 UDS 时使用 `1048576`） | UDS 双向 Protobuf 帧上限，允许 `1..8388608`；未启用 UDS 时不校验 |
 | `CursorStore` | `NewMemoryCursorStore()` | 本地消息和游标持久层 |
 | `Handler` | `NopHandler{}` | 生命周期和推送回调 |
 | `HTTPClient` | `http.DefaultClient` | 自定义 HTTP 客户端，同时用于 HTTP 与 WebSocket Dial |
@@ -115,7 +119,9 @@ type Config struct {
 | `RequestTimeout` | `10s` | RPC 请求超时 |
 | `AckMessages` | `true` | 收到 `MessagePushed` 后是否自动返回 `AckMessage` |
 | `TransientOnly` | `false` | 是否只收瞬时流量，跳过持久化消息补发 |
-| `RealtimeStream` | `false` | 是否连接 `/ws/realtime` 而非 `/ws/client` |
+| `RealtimeStream` | `false` | WS 选择 `/ws/client` / `/ws/realtime`；UDS 选择 mode 1 / mode 2 |
+
+UDS 的帧格式、取消行为和重连凭据处理见 [原生 Unix socket 接入](unix-socket.md)。
 
 ### `Credentials`
 
@@ -169,12 +175,13 @@ Online session 引用，标识某次 WebSocket 登录连接。常用于定向瞬
 
 ```go
 type MessageCursor struct {
+    Recipient UserRef `json:"recipient,omitempty"`
     NodeID int64 `json:"node_id"`
     Seq    int64 `json:"seq"`
 }
 ```
 
-消息游标，用于标识一条持久化消息在某个节点上的位置。也是 `seen_messages` 和断线恢复的基础单位。
+消息游标以 `(Recipient, NodeID, Seq)` 为完整 key。不同用户、频道或广播不能合并；旧数据省略 Recipient 时服务端只按登录用户自己的收件箱解释。
 
 ---
 
@@ -190,14 +197,15 @@ type Message struct {
     Sender       UserRef `json:"sender"`
     Body         []byte  `json:"body"`
     CreatedAtHLC string  `json:"created_at_hlc"`
+    TraceID      string  `json:"trace_id,omitempty"`
 }
 ```
 
-持久化消息。`(NodeID, Seq)` 构成全局唯一标识。`Body` 是原始字节，SDK 不做 JSON base64 或其它编码转换。
+持久化消息以 `(Recipient, NodeID, Seq)` 标识。`Body` 是原始字节，SDK 不做 JSON base64 或其它编码转换。发送响应的 `TraceID` 保留诊断结果，历史查询和推送不保证携带。
 
 方法：
 
-- `Cursor() MessageCursor`：返回该消息对应的游标 `{NodeID, Seq}`。
+- `Cursor() MessageCursor`：返回该消息对应的游标 `{Recipient, NodeID, Seq}`。
 
 ### `Packet`
 
@@ -220,6 +228,7 @@ type Packet struct {
 
 ```go
 type RelayAccepted struct {
+    TraceID       string       `json:"trace_id,omitempty"`
     PacketID      uint64       `json:"packet_id"`
     SourceNodeID  int64        `json:"source_node_id"`
     TargetNodeID  int64        `json:"target_node_id"`
@@ -237,10 +246,12 @@ type RelayAccepted struct {
 type SendMessageInput struct {
     Target UserRef
     Body   []byte
+    SyncMode MessageSyncMode
+    TraceRequested bool
 }
 ```
 
-`Client.SendMessage()` 的输入参数。
+`Client.SendMessage()` 和 `HTTPClient.PostMessageWithOptions()` 的输入参数。`SyncMode` 允许空值、`MessageSyncModeForceSync`、`MessageSyncModeNoSync`；`TraceRequested` 默认 false，开启后从返回的 `Message.TraceID` 读取结果。
 
 ### `SendPacketInput`
 
@@ -250,10 +261,13 @@ type SendPacketInput struct {
     Body          []byte
     DeliveryMode  DeliveryMode
     TargetSession SessionRef
+    TraceRequested bool
 }
 ```
 
 `Client.SendPacket()` 的输入参数。`DeliveryMode` 必须为 `DeliveryModeBestEffort` 或 `DeliveryModeRouteRetry`。`TargetSession` 可选，指定后只投递给某个具体在线连接。
+
+`TraceRequested` 结果从 `RelayAccepted.TraceID` 读取。HTTP 使用 `PostPacketWithOptions(ctx, token, input) (RelayAccepted, error)`，当前 HTTP 入口不支持 `TargetSession`，非空时明确报错。旧 `PostMessage` / `PostPacket` 签名保持不变。当前用户省略选择器、完整 RPC 与 StreamFrame/tracked API 边界见 [功能清单](features.md)。
 
 ---
 
@@ -508,6 +522,7 @@ type OperationsStatus struct {
     WriteGateReady    bool              `json:"write_gate_ready"`
     ConflictTotal     int64             `json:"conflict_total"`
     MessageTrim       MessageTrimStatus `json:"message_trim"`
+    EventLogTrim      EventLogTrimStatus `json:"event_log_trim"`
     Projection        ProjectionStatus  `json:"projection"`
     Peers             []PeerStatus      `json:"peers,omitempty"`
 }

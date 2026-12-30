@@ -6,7 +6,7 @@
 
 `turntf-go` 同时提供两条能力线：
 
-- `Client`：面向实时业务。底层使用 WebSocket + Protobuf，负责连接、登录、自动重连、请求 ID 匹配、消息游标恢复和事件回调。
+- `Client`：面向实时业务。底层使用 WebSocket 或原生 UDS + Protobuf，负责连接、登录、自动重连、请求 ID 匹配、消息游标恢复和事件回调。传输、完整 RPC 和 Go 扩展边界见 [功能清单](features.md)。
 - `HTTPClient`：面向脚本和后台。底层使用 HTTP JSON，请求简单直接，但不负责任何实时状态或断线恢复。
 
 建议按下面的方式理解它们的关系：
@@ -105,7 +105,7 @@
 `Connect()` 的流程是：
 
 1. 从 `CursorStore.LoadSeenMessages()` 读取本地已持久化游标。
-2. 连接 `/ws/client` 或 `/ws/realtime`。
+2. 连接 `/ws/client`、`/ws/realtime` 或配置的原生 UDS mode 1/2。
 3. 发送带固定 `protocol_version = "client-v1alpha5"` 的 `ClientEnvelope.login`。
 4. 等待第一条服务端消息，必须是 `login_response` 或 `error`。
 5. 校验 `LoginResponse.protocol_version` 后设置内部连接状态，触发 `Handler.OnLogin()`。
@@ -196,12 +196,12 @@ type CursorStore interface {
 推荐至少维护两张表：
 
 - `messages`：保存完整消息体
-- `message_cursors`：保存 `(node_id, seq)`
+- `message_cursors`：保存 `(recipient, node_id, seq)`
 
 推荐唯一键：
 
 ```text
-messages primary key: (node_id, seq)
+messages primary key: (recipient_node_id, recipient_user_id, node_id, seq)
 ```
 
 这样无论消息来自历史补发、实时推送，还是 `send_message_response.message`，都能用同一套幂等逻辑处理。
@@ -215,7 +215,7 @@ messages primary key: (node_id, seq)
 它有几个关键特点：
 
 - 由 `CursorStore.LoadSeenMessages()` 提供
-- 以 `(node_id, seq)` 为单位
+- 以 `(recipient, node_id, seq)` 为单位，不合并不同用户、频道或广播的游标
 - 可以同时包含多个消息生产节点的游标
 - 重连时会重新读取，而不是使用内存快照
 
@@ -227,7 +227,7 @@ messages primary key: (node_id, seq)
 - 上限由 `MaxReconnectDelay` 控制
 - 登录阶段收到 `unauthorized`、`unsupported_protocol_version`，或收到版本不匹配的成功响应时会停止自动重连
 
-重连时 SDK 会再次执行完整登录流程，并重新上报 `seen_messages`。
+重连时 SDK 会再次执行完整登录流程，并重新上报 `seen_messages`。WS/UDS 每次成功登录都刷新短期 reconnect token 和过期时间，有效时替代密码；过期或服务端不返回 token 时使用配置密码。`unauthorized` 会清空 token、通过 `OnError` 报告并停止当前 Client；调用方需新建 Client 显式密码登录。缓存不暴露到 HTTP 或 `LoginInfo`。
 
 ### 7.3 `session_ref`
 
@@ -272,6 +272,7 @@ messages primary key: (node_id, seq)
 `/ws/realtime` 允许的能力主要是：
 
 - `send_message` 的 transient 形式
+- 专用 `stream_frame` 与对应异步结果
 - `list_cluster_nodes`
 - `list_node_logged_in_users`
 - `resolve_user_sessions`
@@ -304,7 +305,8 @@ msg, err := client.SendMessage(ctx, turntf.SendMessageInput{
 
 - 返回的是服务端确认写入后的 `Message`
 - 该消息同样会进入 `CursorStore`
-- 当前高层 `SendMessageInput` 不暴露 proto 里的 `sync_mode`，因此会让服务端使用默认同步策略
+- `SendMessageInput.SyncMode` 可选 `MessageSyncModeForceSync` / `MessageSyncModeNoSync`，空值使用默认策略；SQLite 接受但忽略同步策略
+- `TraceRequested=true` 时可从 `Message.TraceID` 读取发送结果；瞬时包从 `RelayAccepted.TraceID` 读取。默认不采集轨迹
 
 ### 9.2 定向瞬时包
 
@@ -350,7 +352,7 @@ accepted, err := client.SendPacketToSession(
 
 ### 9.4 运维查询
 
-`Client` 比 `HTTPClient` 更完整，支持：
+`Client` 与 `HTTPClient` 都支持以下查询（HTTP 版本需显式 token）：
 
 - `ListUsers` / `WSListUsers`
 - `ListEvents`
@@ -359,11 +361,7 @@ accepted, err := client.SendPacketToSession(
 - `ListClusterNodes`
 - `ListNodeLoggedInUsers`
 
-`HTTPClient` 当前只覆盖：
-
-- `ListUsers`
-- `ListClusterNodes`
-- `ListNodeLoggedInUsers`
+`ResolveUserSessions` 和专用 StreamFrame 当前只有长连接 helper。`OperationsStatus` 包含消息修剪与事件日志修剪两项状态。当前用户查询、元数据、订阅和黑名单可传 `UserRef{}`，频道管理/写入仍需显式 owner，完整条件见 [功能清单](features.md)。
 
 ## 10. 错误处理
 
@@ -430,15 +428,17 @@ default:
 当前已覆盖的方法：
 
 - `Login`
-- `CreateUser` / `CreateChannel` / `ListUsers`
+- `CreateUser` / `CreateChannel` / `ListUsers` / `GetUser` / `UpdateUser` / `DeleteUser`
 - `CreateSubscription`
 - `ListMessages`
-- `PostMessage`
-- `PostPacket`
+- `PostMessage` / `PostMessageWithOptions`
+- `PostPacket` / `PostPacketWithOptions`
 - `ListClusterNodes`
 - `ListNodeLoggedInUsers`
 - `BlockUser` / `UnblockUser` / `ListBlockedUsers`
 - `UpsertAttachment` / `DeleteAttachment` / `ListAttachments`
+- `GetUserMetadata` / `UpsertUserMetadata` / `DeleteUserMetadata` / `ScanUserMetadata`
+- `ListEvents` / `OperationsStatus` / `Metrics`
 
 ## 12. Proto 与生成约束
 
